@@ -185,10 +185,14 @@ async function ensureLatestBinary(): Promise<LatestBinary> {
     // Cached binary exists, lazily download new release in background
     setNextCheckTimeSync();
 
-    await swallowError(async () => {
+    // The update removes the previous release, which may be `cached`, so run what it returns.
+    const updated = await swallowError(async () => {
       const latest = await fetchLatest();
-      await downloadAndVerifyReleaseSync(latest, assetName);
+      return await downloadAndVerifyReleaseSync(latest, assetName);
     });
+    if (updated) {
+      return updated;
+    }
   }
   return { tag: 'cached', bin: cached };
 }
