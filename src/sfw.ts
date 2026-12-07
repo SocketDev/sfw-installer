@@ -152,6 +152,9 @@ function trySymlinkLatest(assetPath: string) {
     }
   } catch (e) {
     console.error('Failed to create latest symlink:', e);
+    // `latest` wasn't moved to this release (for example, another process had `latest-path` open).
+    // Check again on the next run, which finds this release cached and links it.
+    swallowError(() => fs.rmSync(NEXT_CHECK_PATH, { force: true }));
   }
 }
 
