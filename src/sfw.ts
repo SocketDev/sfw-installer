@@ -23,24 +23,49 @@ const CHECK_TTL = 1 * 60 * 60 * 1000;
 // Handles both global and npx temporary installs.
 const INSTALL_ROOT = path.resolve(__dirname, '..');
 const NEXT_CHECK_PATH = path.join(INSTALL_ROOT, NEXT_CHECK_FILE);
-const LATEST_SYMLINK_PATH = path.join(INSTALL_ROOT, '.sfw-cache', 'latest');
+const CACHE_ROOT = path.join(INSTALL_ROOT, '.sfw-cache');
+const LATEST_SYMLINK_PATH = path.join(CACHE_ROOT, 'latest');
+// Used instead of the symlink when one can't be created (Windows without Developer Mode).
+const LATEST_POINTER_PATH = path.join(CACHE_ROOT, 'latest-path');
 
 interface LatestBinary {
   tag: string;
   bin: string;
 }
 
-function findValidCachedReleaseSync(): string | null {
-  const symlinkPath = LATEST_SYMLINK_PATH;
+function readLatestPointer(): string | null {
   try {
-    if (fs.existsSync(symlinkPath)) {
-      const binPath = fs.realpathSync(symlinkPath);
-      if (fs.existsSync(binPath)) {
-        return binPath;
-      }
+    const binPath = path.resolve(CACHE_ROOT, fs.readFileSync(LATEST_POINTER_PATH, 'utf8').trim());
+    // Only trust a file inside a release folder of the cache.
+    return path.dirname(binPath).startsWith(CACHE_ROOT + path.sep) ? binPath : null;
+  } catch {
+    return null;
+  }
+}
+
+function findLatestBinSync(): string | null {
+  try {
+    if (fs.existsSync(LATEST_SYMLINK_PATH)) {
+      return fs.realpathSync(LATEST_SYMLINK_PATH);
     }
   } catch {}
-  return null;
+  return readLatestPointer();
+}
+
+function isSameFile(a: string, b: string): boolean {
+  // The native call returns the on-disk form (letter case, long names on Windows), so two
+  // spellings of one path compare equal. Some virtual drives only support the JS version.
+  for (const realpath of [fs.realpathSync.native, fs.realpathSync]) {
+    try {
+      return realpath(a) === realpath(b);
+    } catch {}
+  }
+  return a === b;
+}
+
+function findValidCachedReleaseSync(): string | null {
+  const binPath = findLatestBinSync();
+  return binPath && fs.existsSync(binPath) ? binPath : null;
 }
 
 function getCachePaths(releaseName: string, assetName: string) {
@@ -104,15 +129,35 @@ function removeSymlink(symlinkPath: string) {
 
 function trySymlinkLatest(assetPath: string) {
   try {
-    const previousBin = swallowError(() => fs.realpathSync(LATEST_SYMLINK_PATH));
-    // Remove previously newest version (symlink target) if it exists and is different
-    if (previousBin && previousBin !== assetPath) {
+    const previousBin = findLatestBinSync();
+    removeSymlink(LATEST_SYMLINK_PATH);
+    try {
+      fs.symlinkSync(assetPath, LATEST_SYMLINK_PATH);
+      swallowError(() => fs.rmSync(LATEST_POINTER_PATH, { force: true }));
+    } catch (err) {
+      // Creating a symlink on Windows needs Developer Mode or admin rights (EPERM),
+      // and some volumes can't hold one at all.
+      if (process.platform !== 'win32') {
+        throw err;
+      }
+      const tmp = `${LATEST_POINTER_PATH}.${process.pid}.tmp`;
+      try {
+        fs.writeFileSync(tmp, path.relative(CACHE_ROOT, assetPath));
+        fs.renameSync(tmp, LATEST_POINTER_PATH);
+      } finally {
+        swallowError(() => fs.rmSync(tmp, { force: true }));
+      }
+    }
+    // Remove previously newest version (symlink target) if it exists and is different,
+    // only once `latest` points at the new one
+    if (previousBin && !isSameFile(path.dirname(previousBin), path.dirname(assetPath))) {
       swallowError(() => fs.rmSync(path.dirname(previousBin), { recursive: true, force: true }));
     }
-    removeSymlink(LATEST_SYMLINK_PATH);
-    fs.symlinkSync(assetPath, LATEST_SYMLINK_PATH);
   } catch (e) {
     console.error('Failed to create latest symlink:', e);
+    // `latest` wasn't moved to this release (for example, another process had `latest-path` open).
+    // Check again on the next run, which finds this release cached and links it.
+    swallowError(() => fs.rmSync(NEXT_CHECK_PATH, { force: true }));
   }
 }
 
@@ -141,6 +186,12 @@ async function downloadAndVerifyReleaseSync(
 
   // If the binary for this release already exists, do not overwrite
   if (fs.existsSync(assetPath)) {
+    // A cached binary that `latest` doesn't point to (for example, when the
+    // symlink failed on an earlier run) would otherwise be re-checked online every run.
+    const latestBin = findLatestBinSync();
+    if (!latestBin || !isSameFile(latestBin, assetPath)) {
+      trySymlinkLatest(assetPath);
+    }
     return { tag: name, bin: assetPath };
   }
 
@@ -185,10 +236,14 @@ async function ensureLatestBinary(): Promise<LatestBinary> {
     // Cached binary exists, lazily download new release in background
     setNextCheckTimeSync();
 
-    await swallowError(async () => {
+    // The update removes the previous release, which may be `cached`, so run what it returns.
+    const updated = await swallowError(async () => {
       const latest = await fetchLatest();
-      await downloadAndVerifyReleaseSync(latest, assetName);
+      return await downloadAndVerifyReleaseSync(latest, assetName);
     });
+    if (updated) {
+      return updated;
+    }
   }
   return { tag: 'cached', bin: cached };
 }
