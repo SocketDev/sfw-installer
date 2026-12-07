@@ -53,11 +53,14 @@ function findLatestBinSync(): string | null {
 }
 
 function isSameFile(a: string, b: string): boolean {
-  try {
-    return fs.realpathSync(a) === fs.realpathSync(b);
-  } catch {
-    return a === b;
+  // The native call returns the on-disk form (letter case, long names on Windows), so two
+  // spellings of one path compare equal. Some virtual drives only support the JS version.
+  for (const realpath of [fs.realpathSync.native, fs.realpathSync]) {
+    try {
+      return realpath(a) === realpath(b);
+    } catch {}
   }
+  return a === b;
 }
 
 function findValidCachedReleaseSync(): string | null {
